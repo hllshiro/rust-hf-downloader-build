@@ -1,4 +1,4 @@
-# check-and-build.yml - 自动检测 crates.io 新版本并编译发布
+# check-and-build.yml - 定时检测 crates.io 新版本并编译发布
 name: Check & Build
 
 on:
@@ -10,8 +10,15 @@ on:
       force_build:
         description: '强制编译（忽略版本检查）'
         required: false
-        default: 'false'
+        default: false
         type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -21,36 +28,51 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       should_build: ${{ steps.check.outputs.should_build }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Check crates.io for latest version
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_BUILD: ${{ inputs.force_build || 'false' }}
         run: |
-          LATEST_VERSION=$(curl -s "https://crates.io/api/v1/crates/rust-hf-downloader" | jq -r '.crate.max_stable_version')
-          echo "Latest version on crates.io: $LATEST_VERSION"
+          set -euo pipefail
 
-          LAST_BUILT=$(cat .last-built-version 2>/dev/null || echo "0.0.0")
-          echo "Last built version: $LAST_BUILT"
+          LATEST=$(curl -fsS -H "User-Agent: rust-hf-downloader-build" \
+            "https://crates.io/api/v1/crates/rust-hf-downloader" \
+            | jq -r '.crate.max_stable_version // empty')
 
-          if [ "$LATEST_VERSION" != "$LAST_BUILT" ] || [ "${{ github.event.inputs.force_build }}" = "true" ]; then
-            echo "New version detected! $LAST_BUILT -> $LATEST_VERSION"
-            echo "should_build=true" >> $GITHUB_OUTPUT
-          else
-            echo "Already built latest version."
-            echo "should_build=false" >> $GITHUB_OUTPUT
+          if ! [[ "$LATEST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "crates.io 返回的版本号无效: '$LATEST'"
+            exit 1
           fi
-          echo "version=$LATEST_VERSION" >> $GITHUB_OUTPUT
+          echo "crates.io 最新版本: $LATEST"
 
-      - name: Update last built version
-        if: steps.check.outputs.should_build == 'true'
-        run: |
-          echo "${{ steps.check.outputs.version }}" > .last-built-version
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .last-built-version
-          git commit -m "chore: update last-built-version to ${{ steps.check.outputs.version }}"
-          git push
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/v${LATEST}")
+
+          case "$STATUS" in
+            200)
+              echo "release v${LATEST} 已存在，无需编译"
+              SHOULD_BUILD=false
+              ;;
+            404)
+              echo "release v${LATEST} 不存在，需要编译"
+              SHOULD_BUILD=true
+              ;;
+            *)
+              echo "查询 release v${LATEST} 失败: HTTP $STATUS"
+              exit 1
+              ;;
+          esac
+
+          if [ "$FORCE_BUILD" = "true" ]; then
+            echo "已开启强制编译"
+            SHOULD_BUILD=true
+          fi
+
+          echo "version=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build
@@ -67,9 +89,10 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+      actions: read
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           pattern: rust-hf-downloader-*
@@ -79,11 +102,25 @@ jobs:
         run: find artifacts -type f | sort
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.check.outputs.version }}
           name: rust-hf-downloader v${{ needs.check.outputs.version }}
           draft: false
           prerelease: false
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: artifacts/*
+
+      - name: Verify release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          COUNT=$(gh release view "v${{ needs.check.outputs.version }}" \
+            --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
+          echo "release v${{ needs.check.outputs.version }} 的附件数量: $COUNT"
+          if [ "$COUNT" -lt 6 ]; then
+            echo "附件数量少于预期（3 个平台各一份压缩包与一份校验文件）"
+            exit 1
+          fi

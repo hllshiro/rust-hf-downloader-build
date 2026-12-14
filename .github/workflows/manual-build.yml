@@ -14,6 +14,13 @@ on:
         default: true
         type: boolean
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   detect-version:
     name: Detect Version
@@ -23,24 +30,41 @@ jobs:
     steps:
       - name: Detect version
         id: detect
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-            echo "Using specified version: $VERSION"
-          else
-            VERSION=$(curl -s "https://crates.io/api/v1/crates/rust-hf-downloader" | jq -r '.crate.max_stable_version')
-            echo "Auto-detected latest version: $VERSION"
-          fi
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          set -euo pipefail
 
-      - name: Verify version exists on crates.io
-        run: |
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/rust-hf-downloader/${{ steps.detect.outputs.version }}")
-          if [ "$STATUS" != "200" ]; then
-            echo "❌ Version ${{ steps.detect.outputs.version }} not found on crates.io (HTTP $STATUS)"
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+            echo "使用指定版本: $VERSION"
+          else
+            VERSION=$(curl -fsS -H "User-Agent: rust-hf-downloader-build" \
+              "https://crates.io/api/v1/crates/rust-hf-downloader" \
+              | jq -r '.crate.max_stable_version // empty')
+            echo "自动检测到最新版本: $VERSION"
+          fi
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "版本号无效: '$VERSION'"
             exit 1
           fi
-          echo "✅ Version ${{ steps.detect.outputs.version }} confirmed on crates.io"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Verify version exists on crates.io
+        env:
+          VERSION: ${{ steps.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "User-Agent: rust-hf-downloader-build" \
+            "https://crates.io/api/v1/crates/rust-hf-downloader/${VERSION}")
+          if [ "$STATUS" != "200" ]; then
+            echo "crates.io 上找不到版本 ${VERSION}（HTTP $STATUS）"
+            exit 1
+          fi
+          echo "已确认 crates.io 上存在版本 ${VERSION}"
 
   build:
     name: Build
@@ -52,13 +76,14 @@ jobs:
   create-release:
     name: Create Release
     needs: [detect-version, build]
-    if: github.event.inputs.publish_release == 'true'
+    if: inputs.publish_release
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+      actions: read
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           pattern: rust-hf-downloader-*
@@ -68,11 +93,25 @@ jobs:
         run: find artifacts -type f | sort
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.detect-version.outputs.version }}
           name: rust-hf-downloader v${{ needs.detect-version.outputs.version }}
           draft: false
           prerelease: false
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: artifacts/*
+
+      - name: Verify release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          COUNT=$(gh release view "v${{ needs.detect-version.outputs.version }}" \
+            --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
+          echo "release v${{ needs.detect-version.outputs.version }} 的附件数量: $COUNT"
+          if [ "$COUNT" -lt 6 ]; then
+            echo "附件数量少于预期（3 个平台各一份压缩包与一份校验文件）"
+            exit 1
+          fi
