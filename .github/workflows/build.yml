@@ -8,17 +8,11 @@ on:
         description: '要编译的 crates.io 版本号'
         required: true
         type: string
-    outputs:
-      artifacts:
-        description: '构建产物列表'
-        value: ${{ jobs.build.outputs.artifacts }}
 
 jobs:
   build:
     name: Build ${{ matrix.target_name }}
     runs-on: ${{ matrix.os }}
-    outputs:
-      artifacts: ${{ steps.package.outputs.artifacts }}
     strategy:
       fail-fast: false
       matrix:
@@ -47,7 +41,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -62,7 +56,7 @@ jobs:
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 
       - name: Cache Rust dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -73,8 +67,8 @@ jobs:
 
       - name: Download and extract source from crates.io
         run: |
-          echo "Downloading rust-hf-downloader v${{ inputs.version }} from crates.io..."
-          curl -L "https://crates.io/api/v1/crates/rust-hf-downloader/${{ inputs.version }}/download" -o source.tar.gz
+          echo "从 crates.io 下载 rust-hf-downloader v${{ inputs.version }}..."
+          curl -fsSL "https://crates.io/api/v1/crates/rust-hf-downloader/${{ inputs.version }}/download" -o source.tar.gz
           tar -xzf source.tar.gz
           # crates.io 解压后目录名格式: rust-hf-downloader-{version}
           mv "rust-hf-downloader-${{ inputs.version }}" source
@@ -86,7 +80,7 @@ jobs:
       - name: Build release binary
         working-directory: source
         run: |
-          echo "Building for target: ${{ matrix.target }}"
+          echo "编译目标: ${{ matrix.target }}"
           cargo build --release --target ${{ matrix.target }}
 
       - name: Verify binary exists
@@ -94,47 +88,38 @@ jobs:
         shell: bash
         run: |
           BINARY_PATH="target/${{ matrix.target }}/release/rust-hf-downloader${{ matrix.exe }}"
-          if [ -f "$BINARY_PATH" ]; then
-            echo "✅ Binary found: $BINARY_PATH"
-            ls -lh "$BINARY_PATH"
-          else
-            echo "❌ Binary not found at expected path"
-            echo "Contents of target/${{ matrix.target }}/release/:"
-            ls -la "target/${{ matrix.target }}/release/" || echo "Directory not found"
+          if [ ! -f "$BINARY_PATH" ]; then
+            echo "未找到编译产物: $BINARY_PATH"
             exit 1
           fi
+          ls -lh "$BINARY_PATH"
 
-      - name: Package (Linux/macOS)
-        id: package
+      - name: Package (Linux)
         if: matrix.archive_ext == 'tar.gz'
         working-directory: source
         run: |
-          BINARY_PATH="target/${{ matrix.target }}/release/rust-hf-downloader${{ matrix.exe }}"
           ARCHIVE_NAME="rust-hf-downloader-v${{ inputs.version }}-${{ matrix.target_name }}.tar.gz"
           tar -czf "../${ARCHIVE_NAME}" -C "target/${{ matrix.target }}/release" "rust-hf-downloader${{ matrix.exe }}"
           cd ..
           sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
-          echo "Archive: ${ARCHIVE_NAME}"
           cat "${ARCHIVE_NAME}.sha256"
 
       - name: Package (Windows)
         if: matrix.archive_ext == 'zip'
-        working-directory: source
         shell: pwsh
         run: |
-          $binaryPath = "target/${{ matrix.target }}/release/rust-hf-downloader${{ matrix.exe }}"
+          $binaryPath = "source/target/${{ matrix.target }}/release/rust-hf-downloader${{ matrix.exe }}"
           $archiveName = "rust-hf-downloader-v${{ inputs.version }}-${{ matrix.target_name }}.zip"
-          Compress-Archive -Path $binaryPath -DestinationPath "../$archiveName"
-          Set-Location ..
+          Compress-Archive -Path $binaryPath -DestinationPath $archiveName
           $hash = (Get-FileHash -Algorithm SHA256 $archiveName).Hash.ToLower()
           Set-Content -Path "${archiveName}.sha256" -Value "$hash  $archiveName"
-          Write-Host "Archive: $archiveName"
           Write-Host "SHA256: $hash  $archiveName"
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rust-hf-downloader-${{ matrix.target_name }}
           path: |
             rust-hf-downloader-v${{ inputs.version }}-${{ matrix.target_name }}.*
+          if-no-files-found: error
           retention-days: 5
